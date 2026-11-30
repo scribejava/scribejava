@@ -1,82 +1,196 @@
-name: ScribeJava - Release & Publish to Maven Central
+name: ScribeJava – Publish to Maven Central
+
 on:
   push:
     tags: [ "v*" ]
 
 concurrency:
-  group: deploy-${{ github.ref_name }}
+  group: publish-central
   cancel-in-progress: false
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  release:
-    name: Release
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          fetch-tags: true
+          persist-credentials: false
 
-      - name: Set up JDK
-        uses: actions/setup-java@v6.3.0
+      - name: Check that the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "Tag ${GITHUB_REF_NAME} points to a commit that is not on main" >&2
+            exit 1
+          fi
+
+      - name: Setup JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: corretto
-          java-version: '25'
-          server-id: central
-          server-username: OSSRH_USERNAME
-          server-password: OSSRH_PASSWORD
-          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+          java-version: 25
 
       - name: Read project version from pom.xml
         id: ver
         run: |
-          VERSION=$(mvn -q -Dexec.executable=echo -Dexec.args='${project.version}' --non-recursive org.codehaus.mojo:exec-maven-plugin:3.5.0:exec)
+          set -Eeuo pipefail
+          VERSION="$(./mvnw -q -N -DforceStdout help:evaluate -Dexpression=project.version)"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Verify tag matches project version
+      - name: Check the version
         env:
           VERSION: ${{ steps.ver.outputs.version }}
-          TAG: ${{ github.ref_name }}
         run: |
-          if [[ "$VERSION" == *-SNAPSHOT ]]; then
-            echo "::error::Project version $VERSION is a SNAPSHOT and cannot be released"
-            exit 1
-          fi
-          if [[ "$TAG" != "v$VERSION" ]]; then
-            echo "::error::Tag $TAG does not match project version v$VERSION"
+          if [ "${GITHUB_REF_NAME#v}" != "$VERSION" ] || [[ "$VERSION" == *-SNAPSHOT ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match a release version in the pom (${VERSION})" >&2
             exit 1
           fi
 
-      - name: Build & Publish to Maven Central
-        run: mvn -B -DperformRelease=true clean deploy
+      - name: Build into a local folder
+        run: |
+          set -Eeuo pipefail
+          ./mvnw -B -P release clean deploy -DaltDeploymentRepository="local::file://${PWD}/target/staging"
+
+      - name: Upload the unsigned artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staging
+          path: target/staging
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: maven-central
+    permissions: {}
+    steps:
+      - name: Download the unsigned artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: staging
+          path: staging
+
+      - name: Sign and bundle
         env:
-          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
-          OSSRH_USERNAME: ${{ secrets.OSSRH_USERNAME }}
-          OSSRH_PASSWORD: ${{ secrets.OSSRH_PASSWORD }}
+          GROUP_PATH: net/lbku
+          ARTIFACT_IDS: >-
+            scribejava scribejava-core scribejava-java8 scribejava-apis scribejava-httpclient-ahc
+            scribejava-httpclient-okhttp scribejava-httpclient-apache scribejava-httpclient-armeria
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -Eeuo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          cd staging
+          find . -type f -name 'maven-metadata*' -delete
+
+          # Refuse to sign anything this release is not meant to contain
+          find . -type f | while read -r file; do
+            expected=false
+            for id in $ARTIFACT_IDS; do
+              if [ "$(dirname "$file")" = "./${GROUP_PATH}/${id}/${VERSION}" ]; then
+                expected=true
+              fi
+            done
+            if [ "$expected" != true ]; then
+              echo "Unexpected file in the build output: ${file}" >&2
+              exit 1
+            fi
+          done
+
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+
+          find . -type f ! -name '*.md5' ! -name '*.sha1' ! -name '*.sha256' ! -name '*.sha512' ! -name '*.asc' |
+            while read -r file; do
+              printf '%s' "$GPG_PASSPHRASE" |
+                gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign "$file"
+            done
+
+          zip -q -r ../bundle.zip .
+
+      - name: Upload to the Central Portal and wait for validation
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          TOKEN="$(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 | tr -d '\n')"
+          echo "::add-mask::${TOKEN}"
+          API="https://central.sonatype.com/api/v1/publisher"
+          NAME="${GITHUB_REPOSITORY#*/}-${GITHUB_REF_NAME}"
+
+          ID="$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer ${TOKEN}" \
+            --form bundle=@bundle.zip \
+            "${API}/upload?name=${NAME}&publishingType=USER_MANAGED")"
+          echo "Deployment ${ID}"
+
+          for _ in $(seq 60); do
+            STATUS="$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer ${TOKEN}" "${API}/status?id=${ID}")"
+            case "$(jq -r .deploymentState <<< "$STATUS")" in
+              VALIDATED)
+                echo "Validated. Publish it at https://central.sonatype.com/publishing/deployments"
+                exit 0
+                ;;
+              FAILED)
+                jq .errors <<< "$STATUS" >&2
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+
+          echo "Timed out waiting for validation" >&2
+          exit 1
+
+  release:
+    needs: [ build, publish ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the built artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: staging
+          path: staging
 
       - name: Extract release notes from CHANGELOG.md
-        id: notes
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          VER="${{ steps.ver.outputs.version }}"
-          awk -v ver="$VER" 'BEGIN { regex="^##[[:space:]]+\\[?" ver "\\]?([[:space:]]*-.*)?$" } $0 ~ regex {flag=1; next} flag && /^##[[:space:]]/ {flag=0} flag' CHANGELOG.md > RELEASE_NOTES.md || true
-          if [ ! -s RELEASE_NOTES.md ]; then
-            echo "No changelog section found for ${VER}." > RELEASE_NOTES.md
-          fi
-          echo "path=RELEASE_NOTES.md" >> "$GITHUB_OUTPUT"
+          awk -v ver="$VERSION" '
+            /^## / { found = index($0, "## [" ver "]") == 1; next }
+            /^\[[^]]+\]:/ { found = 0 }
+            found
+          ' CHANGELOG.md > RELEASE_NOTES.md
 
-      - name: Create GitHub Release and upload artifacts
+          if [ ! -s RELEASE_NOTES.md ]; then
+            echo "No changelog section found for ${VERSION}." > RELEASE_NOTES.md
+          fi
+
+      - name: Create a draft GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ github.ref_name }}
           name: scribejava ${{ github.ref_name }}
-          body_path: ${{ steps.notes.outputs.path }}
-          overwrite_files: true
-          files: |
-            */target/*.jar
+          body_path: RELEASE_NOTES.md
+          draft: true
+          fail_on_unmatched_files: true
+          files: staging/net/lbku/*/${{ needs.build.outputs.version }}/*.jar
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

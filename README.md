@@ -1,7 +1,7 @@
 # ScribeJava (net.lbku fork), the simple OAuth client Java lib!
 
 [![Maven Central](https://img.shields.io/maven-central/v/net.lbku/scribejava-core)](https://central.sonatype.com/artifact/net.lbku/scribejava-core)
-[![Build & Test](https://github.com/lbkulinski/scribejava/actions/workflows/build.yaml/badge.svg)](https://github.com/lbkulinski/scribejava/actions/workflows/build.yaml)
+[![Build & Test](https://github.com/lbkulinski/scribejava/actions/workflows/merge.yaml/badge.svg?branch=main)](https://github.com/lbkulinski/scribejava/actions/workflows/merge.yaml)
 [![Javadoc](https://javadoc.io/badge2/net.lbku/scribejava-core/javadoc.svg)](https://javadoc.io/doc/net.lbku/scribejava-core)
 ![Java Version](https://img.shields.io/badge/Java-11%2B-orange)
 [![License](https://img.shields.io/github/license/lbkulinski/scribejava)](LICENSE.txt)
